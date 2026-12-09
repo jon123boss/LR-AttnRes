@@ -389,6 +389,8 @@ def get_model(config, device):
             use_attnres = config["use_attnres"],
             use_fused_attnres = config.get("use_fused_attnres", False),
             attnres_backend = config.get("attnres_backend", "legacy"),
+            depth_query_variant = config.get("depth_query_variant", ""),
+            depth_query_cadence = config.get("depth_query_cadence"),
             attnres_type = config["attnres_type"],
             attnres_num_blocks = config["attnres_num_blocks"],
             attnres_block_average = config.get("attnres_block_average", True),

@@ -5,6 +5,8 @@ git clone https://github.com/jon123boss/LR-AttnRes
 cd LR-AttnRes
 ```
 
+See [IDLR-AttnRes experiments](IDLR_ATTNRES.md) for matched static and input-dependent query configs, the 0.5B launch commands, and the latest results.
+
 ## Residual comparison baselines
 
 The trainer also supports Qwen Gated Residuals, Hy4 iHC and mHC through
