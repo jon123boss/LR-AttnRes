@@ -6,6 +6,7 @@ from torch.nn import functional as F
 from dataclasses import dataclass
 from functools import partial
 import math
+from idlr_routing import DepthQueries, RECIPES, block_sizes, depth_block_ends, resolve_depth_cadence
 from fast_attnres import (
     FAST_ATTNRES_DTYPES,
     FAST_ATTNRES_MAX_SOURCES,
@@ -127,6 +128,8 @@ class ModelConfig:
     # Keep the dataclass default legacy for old direct-library callers and
     # checkpoints; train.py opts into auto by default.
     attnres_backend: str = "legacy"
+    depth_query_variant: str = ""
+    depth_query_cadence: int = None
 
     def __post_init__(self):
         if self.residual_type not in {"standard", "gated", "ihc", "mhc"}:
@@ -155,6 +158,21 @@ class ModelConfig:
         requested_attnres_backend = str(self.attnres_backend or "legacy").lower()
         if requested_attnres_backend not in {"auto", "legacy", "fast"}:
             raise ValueError("attnres_backend must be one of: auto, legacy, fast")
+        if self.depth_query_variant:
+            recipe = RECIPES.get(self.depth_query_variant)
+            if recipe is None:
+                raise ValueError(f"Unknown depth query recipe: {self.depth_query_variant}")
+            if (self.use_attnres or self.use_lrid or self.use_fused_attnres
+                    or self.residual_type != "standard" or self.norm_pos != "before"):
+                raise ValueError("Depth query recipes require standard pre-norm writers and their own router")
+            if requested_attnres_backend == "fast":
+                raise ValueError("Depth query recipes select their routed backend independently; omit attnres_backend")
+            if not 1 <= self.lrid_rank <= self.n_embd:
+                raise ValueError("Depth query rank must be between 1 and n_embd")
+            if recipe.layout == "split" and (self.lrid_rank % 2 or 2 * self.lrid_rank >= self.n_embd):
+                raise ValueError("Split queries require an even rank smaller than half the model width")
+            ends = depth_block_ends(2 * self.n_layer, self.attnres_num_blocks)
+            self.depth_query_cadence = resolve_depth_cadence(self.depth_query_variant, ends, self.depth_query_cadence)
         self.attnres_type = (self.attnres_type or "block")
         self.attnres_type = self.attnres_type.lower()
         self.attnres_block_average_mode = (self.attnres_block_average_mode or "count").lower()
@@ -901,6 +919,18 @@ class OBPM(nn.Module):
                 config.n_embd, config.residual_num_streams,
                 **(options if config.residual_type == "gated" else {}),
             )
+        if config.depth_query_variant:
+            writes = 2 * config.n_layer
+            ends = depth_block_ends(writes, config.attnres_num_blocks)
+            router = DepthQueries(config.depth_query_variant, config.lrid_rank, writes)
+            self.transformer["depth_queries"] = router
+            self.depth_history_ends = ends
+            self.depth_boundaries = ends if router.recipe.aligned else tuple(
+                range(config.depth_query_cadence, writes + 1, config.depth_query_cadence)
+            )
+            self.depth_grouped = (router.recipe.grouped and len(ends) <= 9
+                                  and set(block_sizes(ends)) == {6}
+                                  and (config.n_embd, config.lrid_rank) == (1024, 128))
         self._fast_attnres_op = None
         # Fast-AttnRes v2 is CUDA/BF16-only. Construction happens on CPU, so
         # the production route is armed only after the caller moves the full
@@ -913,6 +943,11 @@ class OBPM(nn.Module):
         for name in ("attnres_block_alphas", "attnres_block_betas"):
             if hasattr(self.transformer, name):
                 preserved_fp32[name] = getattr(self.transformer, name).detach().clone()
+        if self.config.depth_query_variant:
+            preserved_fp32.update({
+                f"depth_queries.{name}": value.detach().clone()
+                for name, value in self.transformer.depth_queries.named_parameters()
+            })
         if self.config.residual_type != "standard":
             preserved_fp32.update({
                 name: param.detach().clone()
@@ -2902,6 +2937,61 @@ class OBPM(nn.Module):
         output = x if return_hidden else F.linear(x, self.get_lm_head_weight())
         return (output, new_kv) if use_cache else output
 
+    def _forward_depth_queries(self, embedding, past_kv, use_cache, cu_doc_len, max_doc_len, return_hidden):
+        router = self.transformer.depth_queries
+        completed = (embedding,)
+        latest = embedding
+        new_kv = [] if use_cache else None
+        if (self.depth_grouped and embedding.is_cuda and self.training and torch.is_grad_enabled()
+                and embedding.size(0) * embedding.size(1) >= 64
+                and past_kv is None and not use_cache):
+            start = 0
+            for end in self.depth_history_ends:
+                writers = []
+                for layer_id in range(start // 2, end // 2):
+                    layer = self.transformer.layers[layer_id]
+                    writers.extend((
+                        partial(layer.forward_attention, cu_doc_len=cu_doc_len, max_doc_len=max_doc_len),
+                        layer.forward_mlp,
+                    ))
+                completed, latest = router.forward_block(start, end, completed, latest, tuple(writers))
+                start = end
+            x = router(start, completed, latest)
+        else:
+            partial_sum = None
+            boundary = embedding
+            for layer_id, layer in enumerate(self.transformer.layers):
+                for offset in range(2):
+                    site = 2 * layer_id + offset
+                    if site in self.depth_boundaries:
+                        boundary = latest
+                    source = latest if router.recipe.source == "latest" else boundary
+                    values = completed if partial_sum is None else (*completed, partial_sum)
+                    x = router(site, values, source)
+                    if offset == 0:
+                        latest = layer.forward_attention(
+                            x, past_kv=None if past_kv is None else past_kv[layer_id],
+                            use_cache=use_cache, cu_doc_len=cu_doc_len, max_doc_len=max_doc_len,
+                        )
+                        if use_cache:
+                            latest, present = latest
+                            new_kv.append(present)
+                    else:
+                        latest = layer.forward_mlp(x)
+                    if router.recipe.full_history:
+                        completed = (*completed, latest)
+                    else:
+                        partial_sum = latest if partial_sum is None else partial_sum + latest
+                        if site + 1 in self.depth_history_ends:
+                            completed = (*completed, partial_sum)
+                            partial_sum = None
+            head = 2 * self.config.n_layer
+            source = latest if head in self.depth_boundaries or router.recipe.source == "latest" else boundary
+            x = router(head, completed, source)
+        x = norm(x)
+        output = x if return_hidden else F.linear(x, self.get_lm_head_weight())
+        return (output, new_kv) if use_cache else output
+
     def forward(
         self,
         idx,
@@ -2915,6 +3005,10 @@ class OBPM(nn.Module):
         assert T <= self.config.block_size, f"Token length {T} exceeds max sequence length {self.config.block_size}"
         
         x = self.transformer.wte(idx)
+        if self.config.depth_query_variant:
+            return self._forward_depth_queries(
+                x, past_kv, use_cache, cu_doc_len, max_doc_len, return_hidden,
+            )
         if self.config.residual_type != "standard":
             return self._forward_residual_baseline(
                 x, past_kv, use_cache, cu_doc_len, max_doc_len, return_hidden,

@@ -55,6 +55,7 @@ from dataloader import create_dataloaders, DataLoaderConfig, warmup_boundaries
 from typing import Optional, List, Dict, Any
 from model import OBPM
 from fast_attnres import print_fast_attnres_banner
+from idlr_routing import RECIPES as _DEPTH_QUERY_RECIPES, ROUTED_FAST_VERSION, cuda_routing
 import torch.nn.functional as F
 from tokenizer_utils import (
     GPT4_EOT_TOKEN as _GPT4_EOT_TOKEN,
@@ -574,6 +575,8 @@ def parse_args():
     )
     parser.add_argument("--attnres_type", choices=("full", "block"), default=attnres_type)
     parser.add_argument("--attnres_num_blocks", type=int, default=attnres_num_blocks)
+    parser.add_argument("--depth-query-variant", choices=tuple(_DEPTH_QUERY_RECIPES))
+    parser.add_argument("--depth-query-cadence", type=int)
     parser.add_argument("--attnres_block_average", type=_str_to_bool, nargs="?", const=True, default=attnres_block_average)
     parser.add_argument("--no-attnres_block_average", dest="attnres_block_average", action="store_false")
     parser.add_argument("--attnres_block_average_mode", choices=("count", "sqrt"), default=attnres_block_average_mode)
@@ -694,6 +697,8 @@ use_fused_attnres = args.use_fused_attnres
 attnres_backend = args.attnres_backend or "auto"
 attnres_type = args.attnres_type
 attnres_num_blocks = args.attnres_num_blocks
+depth_query_variant = args.depth_query_variant or ""
+depth_query_cadence = args.depth_query_cadence
 attnres_block_average = args.attnres_block_average
 attnres_block_average_mode = args.attnres_block_average_mode
 attnres_block_count_prior = args.attnres_block_count_prior
@@ -787,6 +792,15 @@ interactive_after_train = interactive_after_train and master_process
 
 config = get_config(sys.modules[__name__].__dict__)
 start_step, checkpoint, model, model_config = get_model(config, device)
+for field in ("depth_query_variant", "depth_query_cadence"):
+    requested = getattr(args, field)
+    if requested is not None and requested != getattr(model_config, field):
+        raise ValueError(f"Requested {field} differs from the saved architecture")
+    config[field] = getattr(model_config, field)
+if checkpoint is not None and args.depth_query_variant:
+    for field in ("attnres_num_blocks", "lrid_rank"):
+        if getattr(args, field) != getattr(model_config, field):
+            raise ValueError(f"Requested {field} differs from the saved depth query geometry")
 for field in (
     "residual_type", "residual_num_streams", "gated_residual_rank",
     "gated_residual_norm_backend", "mhc_sinkhorn_iters", "mhc_sinkhorn_backend",
@@ -819,6 +833,8 @@ if checkpoint is not None:
         )
 if device.type == "cuda":
     model.to_mixed_precision(dtype=torch.bfloat16)
+    if model_config.depth_query_variant:
+        cuda_routing()
 if model_config.attnres_backend == "fast":
     fast_attnres_report = model.require_fast_attnres(validate_package=True)
 else:
@@ -897,6 +913,15 @@ criterion = get_criterion(config)
 training_runtime = capture_training_runtime(criterion, device)
 training_runtime["attnres_backend"] = model_config.attnres_backend
 training_runtime["fast_attnres"] = fast_attnres_report
+if model_config.depth_query_variant:
+    training_runtime["depth_query"] = {
+        "variant": model_config.depth_query_variant,
+        "cadence": model_config.depth_query_cadence,
+        "backend": "triton" if device.type == "cuda" else "reference",
+        "fast_attnres_version": ROUTED_FAST_VERSION if device.type == "cuda" else None,
+        "grouped_history": (device.type == "cuda" and unwrap_model(model).depth_grouped
+                            and batch_size * block_size >= 64),
+    }
 optimizers = get_optimizers(config, model)
 muon_optimizer, adamw_optimizer = optimizers
 schedulers = get_schedulers(config, muon_optimizer, adamw_optimizer)
