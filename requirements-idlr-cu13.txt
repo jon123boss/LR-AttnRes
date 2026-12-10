@@ -1,1 +1,1 @@
-fast-attnres @ git+https://github.com/jon123boss/fast-attnres.git@468aac7e710586d07a3b10e6789b929c3552322a
+fast-attnres==2.2.2

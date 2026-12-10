@@ -61,7 +61,7 @@ RECIPES = {
 }
 
 EPS = torch.finfo(torch.float32).eps
-ROUTED_FAST_VERSION = "2.2.2.dev0"
+ROUTED_FAST_VERSION = "2.2.2"
 _REPLAY = {"boundary-zero-ab", "boundary-zero-ab-no-rms"}
 
 
