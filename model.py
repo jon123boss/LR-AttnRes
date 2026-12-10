@@ -6,7 +6,7 @@ from torch.nn import functional as F
 from dataclasses import dataclass
 from functools import partial
 import math
-from idlr_routing import DepthQueries, RECIPES, block_sizes, depth_block_ends, resolve_depth_cadence
+from idlr_routing import DepthQueries, RECIPES, depth_block_ends, resolve_depth_cadence
 from fast_attnres import (
     FAST_ATTNRES_DTYPES,
     FAST_ATTNRES_MAX_SOURCES,
@@ -169,8 +169,8 @@ class ModelConfig:
                 raise ValueError("Depth query recipes select their routed backend independently; omit attnres_backend")
             if not 1 <= self.lrid_rank <= self.n_embd:
                 raise ValueError("Depth query rank must be between 1 and n_embd")
-            if recipe.layout == "split" and (self.lrid_rank % 2 or 2 * self.lrid_rank >= self.n_embd):
-                raise ValueError("Split queries require an even rank smaller than half the model width")
+            if recipe.layout == "split" and 2 * self.lrid_rank > self.n_embd:
+                raise ValueError("Split queries need room for two adjacent rank slices")
             ends = depth_block_ends(2 * self.n_layer, self.attnres_num_blocks)
             self.depth_query_cadence = resolve_depth_cadence(self.depth_query_variant, ends, self.depth_query_cadence)
         self.attnres_type = (self.attnres_type or "block")
@@ -928,9 +928,15 @@ class OBPM(nn.Module):
             self.depth_boundaries = ends if router.recipe.aligned else tuple(
                 range(config.depth_query_cadence, writes + 1, config.depth_query_cadence)
             )
-            self.depth_grouped = (router.recipe.grouped and len(ends) <= 9
-                                  and set(block_sizes(ends)) == {6}
-                                  and (config.n_embd, config.lrid_rank) == (1024, 128))
+            self.depth_grouped = False
+            if router.recipe.grouped:
+                try:
+                    from attnres._sources import supports_source_block
+                except ImportError:
+                    # CPU and MPS use the Torch reference without a CUDA package.
+                    pass
+                else:
+                    self.depth_grouped = supports_source_block(config.n_embd, config.lrid_rank, len(ends))
         self._fast_attnres_op = None
         # Fast-AttnRes v2 is CUDA/BF16-only. Construction happens on CPU, so
         # the production route is armed only after the caller moves the full
@@ -2942,18 +2948,18 @@ class OBPM(nn.Module):
         completed = (embedding,)
         latest = embedding
         new_kv = [] if use_cache else None
-        if (self.depth_grouped and embedding.is_cuda and self.training and torch.is_grad_enabled()
-                and embedding.size(0) * embedding.size(1) >= 64
+        if (self.depth_grouped and embedding.is_cuda and embedding.dtype == torch.bfloat16
+                and self.training and torch.is_grad_enabled()
                 and past_kv is None and not use_cache):
             start = 0
             for end in self.depth_history_ends:
                 writers = []
-                for layer_id in range(start // 2, end // 2):
-                    layer = self.transformer.layers[layer_id]
-                    writers.extend((
-                        partial(layer.forward_attention, cu_doc_len=cu_doc_len, max_doc_len=max_doc_len),
-                        layer.forward_mlp,
-                    ))
+                for site in range(start, end):
+                    layer = self.transformer.layers[site // 2]
+                    writer = layer.forward_mlp if site % 2 else partial(
+                        layer.forward_attention, cu_doc_len=cu_doc_len, max_doc_len=max_doc_len,
+                    )
+                    writers.append(writer)
                 completed, latest = router.forward_block(start, end, completed, latest, tuple(writers))
                 start = end
             x = router(start, completed, latest)

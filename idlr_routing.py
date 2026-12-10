@@ -1,8 +1,6 @@
 """Static and input-dependent depth reads for the paper's block-sum recipe."""
 
 from dataclasses import dataclass, replace
-from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, version
 import math
 
 import torch
@@ -25,6 +23,7 @@ class QueryRecipe:
     scale_bias: bool = False
     unit_scale: bool = False
     full_history: bool = False
+    bias_outside: bool = False
 
 
 _HISTORICAL = QueryRecipe()
@@ -32,6 +31,7 @@ _ZERO = replace(_HISTORICAL, bias_init_std=0.0)
 _ALIGNED = replace(_ZERO, aligned=True, grouped=True)
 _STATIC = replace(_ZERO, source="static", layout="shared_tail", gain="absent", rms=False, unit_scale=True)
 _ALIGNED_RAW = replace(_ALIGNED, rms=False)
+_BIAS_OUTSIDE = replace(_ALIGNED_RAW, unit_scale=True, bias_outside=True)
 _LATEST_RAW = replace(_ZERO, source="latest", rms=False, unit_scale=True)
 
 RECIPES = {
@@ -50,6 +50,8 @@ RECIPES = {
     "boundary-zero-ab": _ZERO,
     "boundary-zero-ab-no-rms": replace(_ZERO, rms=False),
     "boundary-aligned-zero-ab": _ALIGNED,
+    "boundary-aligned-bias-outside": _BIAS_OUTSIDE,
+    "boundary-aligned-bias-outside-direct": replace(_BIAS_OUTSIDE, grouped=False),
     "boundary-aligned-zero-ab-direct": replace(_ALIGNED, grouped=False),
     "boundary-aligned-zero-ab-no-rms": _ALIGNED_RAW,
     "boundary-aligned-zero-ab-no-rms-unit-scale": replace(_ALIGNED_RAW, unit_scale=True),
@@ -59,7 +61,7 @@ RECIPES = {
 }
 
 EPS = torch.finfo(torch.float32).eps
-ROUTED_FAST_VERSION = "2.2.1"
+ROUTED_FAST_VERSION = "2.2.2.dev0"
 _REPLAY = {"boundary-zero-ab", "boundary-zero-ab-no-rms"}
 
 
@@ -86,12 +88,12 @@ def resolve_depth_cadence(variant, ends, cadence):
     return cadence
 
 
-@lru_cache(maxsize=1)
 def cuda_routing():
+    # The module version is a static attribute during full-graph capture.
     try:
-        installed = version("fast-attnres")
-    except PackageNotFoundError:
-        installed = None
+        from attnres import __version__ as installed
+    except ImportError as error:
+        raise RuntimeError(f"CUDA depth-query recipes require fast-attnres=={ROUTED_FAST_VERSION}") from error
     if installed != ROUTED_FAST_VERSION:
         raise RuntimeError(f"CUDA depth-query recipes require fast-attnres=={ROUTED_FAST_VERSION}")
     from attnres.routing import RoutingTransform, attnres_routed
@@ -130,14 +132,21 @@ class DepthQueries(nn.Module):
             bias = bias * math.sqrt(self.rank)
         gain = 1.0 if self.gain is None else self.gain[0 if recipe.share_gain else site - 1].float()
         rank = self.rank
-        features = source[..., -rank:] if recipe.layout == "shared_tail" else source[..., -2 * rank:-rank]
-        features = features.float()
+        features = self.query_features(source)
         query = features * gain + bias
         if recipe.gain == "dense":
             offdiagonal = self.gain_offdiagonal[site - 1].float()
             matrix = offdiagonal.new_zeros(rank, rank).scatter(1, self.mixing_columns, offdiagonal)
             query = query + F.linear(features, matrix) * (rank - 1)**-0.5
         return F.rms_norm(query, (rank,), eps=EPS) if recipe.rms else query
+
+    def query_features(self, source):
+        rank = self.rank
+        features = source[..., -rank:] if self.recipe.layout == "shared_tail" else source[..., -2 * rank:-rank]
+        features = features.float()
+        if self.recipe.bias_outside:
+            features = F.rms_norm(features, (rank,), eps=EPS) * rank**-0.5
+        return features
 
     def forward(self, site, values, source):
         if len(values) == 1:
@@ -165,10 +174,20 @@ class DepthQueries(nn.Module):
         from attnres._kernels.idlr_block_training import train_source_block
 
         # Read zero has a sole source, so there is no learned row for it.
-        queries = [self.query(site, source).flatten(0, -2) for site in range(max(1, start), end)]
-        if start == 0:
-            queries.insert(0, torch.zeros_like(queries[0]))
+        first = max(1, start)
+        if first == end:
+            queries = source.new_zeros((1, source.numel() // source.size(-1), self.rank),
+                                       dtype=torch.float32)
+        elif self.recipe.bias_outside:
+            features = self.query_features(source).reshape(-1, self.rank)
+            gain = self.gain[first - 1:end - 1, None, :].float()
+            bias = self.bias[first - 1:end - 1, None, :].float()
+            queries = features * gain + bias
+        else:
+            queries = torch.stack([self.query(site, source).flatten(0, -2) for site in range(first, end)])
+        if start == 0 and first < end:
+            queries = torch.cat((queries.new_zeros((1, *queries.shape[1:])), queries))
         return train_source_block(
-            completed, torch.stack(queries), None, None, writers, EPS, self.scale,
+            completed, queries, None, None, writers, EPS, self.scale,
             rms_norm=True, query_at=None, group_history_grad=True,
         )

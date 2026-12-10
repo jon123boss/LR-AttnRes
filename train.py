@@ -193,6 +193,7 @@ n_head = 16
 n_embd = 1024
 vocab_size = _GPT4_VOCAB_SIZE
 mlp_hidden_dim = 2816
+_MODEL_SHAPE_FIELDS = ("n_layer", "n_head", "n_embd", "mlp_hidden_dim")
 mlp_ratio = None
 weight_tying = False
 flash_attention = True
@@ -468,6 +469,8 @@ def parse_args():
     parser.add_argument("--out_dir", type=str, default=out_dir)
     parser.add_argument("--dataset_dir", type=str, default=dataset_dir)
     parser.add_argument("--batch_size", type=int, default=batch_size)
+    for field in _MODEL_SHAPE_FIELDS:
+        parser.add_argument(f"--{field}", type=int)
     parser.add_argument("--grad_accum_steps", type=int, default=grad_accum_steps)
     parser.add_argument("--ckpt_interval", type=int, default=ckpt_interval)
     parser.add_argument(
@@ -686,6 +689,12 @@ full_run_eval_torch_max_autotune = args.full_run_eval_torch_max_autotune
 use_doc_masking = args.use_doc_masking
 doc_mask_cu_seqlens_size = args.doc_mask_cu_seqlens_size
 doc_mask_static_max_seqlen = args.doc_mask_static_max_seqlen
+for field in _MODEL_SHAPE_FIELDS:
+    requested = getattr(args, field)
+    if requested is not None:
+        if requested < 1:
+            raise ValueError(f"{field} must be positive")
+        globals()[field] = requested
 residual_type = args.residual_type or residual_type
 residual_num_streams = args.residual_num_streams if args.residual_num_streams is not None else residual_num_streams
 gated_residual_rank = args.gated_residual_rank
@@ -792,7 +801,7 @@ interactive_after_train = interactive_after_train and master_process
 
 config = get_config(sys.modules[__name__].__dict__)
 start_step, checkpoint, model, model_config = get_model(config, device)
-for field in ("depth_query_variant", "depth_query_cadence"):
+for field in (*_MODEL_SHAPE_FIELDS, "depth_query_variant", "depth_query_cadence"):
     requested = getattr(args, field)
     if requested is not None and requested != getattr(model_config, field):
         raise ValueError(f"Requested {field} differs from the saved architecture")
@@ -920,7 +929,7 @@ if model_config.depth_query_variant:
         "backend": "triton" if device.type == "cuda" else "reference",
         "fast_attnres_version": ROUTED_FAST_VERSION if device.type == "cuda" else None,
         "grouped_history": (device.type == "cuda" and unwrap_model(model).depth_grouped
-                            and batch_size * block_size >= 64),
+                            and next(unwrap_model(model).transformer.wte.parameters()).dtype == torch.bfloat16),
     }
 optimizers = get_optimizers(config, model)
 muon_optimizer, adamw_optimizer = optimizers

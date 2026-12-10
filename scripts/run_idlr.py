@@ -24,7 +24,7 @@ def main():
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args()
     recipe = RECIPES[args.arm]
-    if not 1 <= args.rank <= 1024 or (recipe.layout == "split" and (args.rank % 2 or args.rank >= 512)):
+    if not 1 <= args.rank <= 1024 or (recipe.layout == "split" and args.rank > 512):
         parser.error("Invalid rank for the selected layout at width 1024")
     try:
         depth_block_ends(48, args.blocks)

@@ -8,6 +8,7 @@ The static block control uses one zero-initialized query vector per read. IDLR a
 | --- | --- |
 | `paper-block` | Static query, block sums, unit scale |
 | `paper-full` | Static query, individual writes, unit scale |
+| `boundary-aligned-bias-outside` | `b + a * RMSNorm(s) / sqrt(r)` with both vectors initialized to zero |
 | `boundary-aligned-zero-ab` | `RMSNorm(a * s + b)` with zero gain and bias, scale `1/sqrt(r)` |
 | `boundary-aligned-zero-ab-direct` | Same routing equation with one CUDA read at a time |
 | `boundary-aligned-zero-ab-no-rms` | Unnormalized query, scale `1/sqrt(r)` |
@@ -20,7 +21,18 @@ Aligned queries refresh at each actual history-block boundary. With the default 
 
 ## Run a matched pair
 
-Use the CUDA 13.0 BF16 environment with PyTorch and FlashAttention described in [the runtime guide](FUSED_ATTNRES.md). Install the routed kernel in the IDLR environment with `python -m pip install -r requirements-idlr-cu13.txt`. The older trainer modes using Fast-AttnRes 2.0.1 have their own environment. The default six-write, rank-128 aligned blocks use the grouped history kernel during CUDA training. Other block sizes, the direct arm, and evaluation use the per-read route. CPU and MPS use the Torch reference for the depth read.
+Use the CUDA 13.0 BF16 environment with PyTorch and FlashAttention described in [the runtime guide](FUSED_ATTNRES.md). Install the routed kernel in the IDLR environment with `python -m pip install -r requirements-idlr-cu13.txt`. The older trainer modes using Fast-AttnRes 2.0.1 have their own environment. Aligned boundary recipes use grouped history gradients in CUDA BF16 training whenever the source pointers and padded tile fit. Direct recipes and evaluation use per-read routing. CPU and MPS use the Torch reference.
+
+For the 1B model, keep the data, token budget, optimizer and compile arguments from the existing training command. Add these model and routing flags for bias-outside IDLR:
+
+```bash
+--n_layer 24 --n_head 24 --n_embd 1536 --mlp_hidden_dim 4224 \
+--attnres_num_blocks 8 --lrid_rank 384 \
+--depth-query-variant boundary-aligned-bias-outside \
+--no-use_attnres --no-use_fused_attnres
+```
+
+The checkpoint records the resolved recipe and the `training_runtime.depth_query.grouped_history` flag. The historical 1B batches were four sequences per device and four local accumulation steps on eight ranks.
 
 Point `DATA` at the same prepared `finewebedu_train_*.bin` and `finewebedu_val_*.bin` uint32 shards for both arms. The launcher runs in the current environment. Use `--wandb` to enable tracking, `--plan` to print the resolved command, and `--resume` to use an existing checkpoint. The trainer saves the variant, rank, geometry, and runtime in the checkpoint.
 

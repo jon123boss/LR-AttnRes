@@ -1,1 +1,1 @@
-fast-attnres @ https://github.com/jon123boss/fast-attnres/releases/download/v2.2.1/fast_attnres-2.2.1-py3-none-any.whl#sha256=c5e189fbd306551e117175356fafe3329e9abcff24dd7760e625c41b6fd18994
+fast-attnres @ git+https://github.com/jon123boss/fast-attnres.git@468aac7e710586d07a3b10e6789b929c3552322a
